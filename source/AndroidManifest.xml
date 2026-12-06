@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.xlh.launchercurve"
+    android:versionCode="6"
+    android:versionName="2.3">
+
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="29" />
+
+    <application
+        android:label="桌面动画曲线"
+        android:hasCode="true">
+
+        <meta-data android:name="xposedmodule" android:value="true" />
+        <meta-data android:name="xposeddescription"
+            android:value="iOS 26 弹簧/贝塞尔曲线 + 场景时长 + 速度继承 + 实时磨砂层（浮层/文件夹），只作用于 com.android.launcher3" />
+        <meta-data android:name="xposedminversion" android:value="93" />
+    </application>
+</manifest>
+
+
+
+
