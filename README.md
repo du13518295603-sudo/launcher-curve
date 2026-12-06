@@ -4,8 +4,8 @@
 
 只作用于 `com.android.launcher3`，不碰系统分区，不改别的应用，出问题删掉配置文件就回来了。
 
-![长按浮层](docs/img/popup.png)
-![打开文件夹](docs/img/folder.png)
+![长按浮层](docs/img/popup.jpg)
+![打开文件夹](docs/img/folder.jpg)
 
 ## 起因
 
