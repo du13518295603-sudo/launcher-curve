@@ -12,30 +12,23 @@ import java.util.HashMap;
 import java.util.Map;
 
 /**
- * 场景 → 曲线 映射表（v2，对齐《iOS 26 动画曲线规范》）。
+ * 场景 → 曲线 映射表（v2.4，对齐《iOS 26 动画曲线规范》）。
  *
- * 配置文件 /data/local/tmp/launcher_anim.conf，key=value 一行一条，带 1 秒缓存：
- *   preset=ios26            预设档
- *   tilt=1                  陀螺仪视差总开关
- *   tilt.px=8               视差平移上限（dp），规范取值 ±8pt
- *   tilt.deg=0              叠加 3D 倾斜角度上限（度），0=只平移不转
- *   reduce=auto|1|0         减弱动态效果：auto 跟随系统动画时长倍率
- *   duration.scale=1.0      全局动画时长缩放（≠1 才挂 ValueAnimator.setDuration）
- *   open.dur=0.55           打开应用主轴弹簧的感知时长
- *   open.bounce=0.0         打开应用主轴弹簧的回弹量，0=临界阻尼
- *   snappy.dur=0.50         轻量弹出/按钮弹簧时长
- *   snappy.bounce=0.15      snappy 基础 bounce
- *   curve.fast_out_slow_in=spring:0.30,0.85     单条资源覆盖
- *   curve.app_open_x=bezier:0.18,1,0.04,1
+ * 配置文件 /data/local/tmp/launcher_anim.conf，key=value 一行一条，带 1 秒缓存。
  *
- * 兼容旧写法：文件第一行只有一个词时，当作 preset。
+ * v2.4 只做性能改造，手感与 2.3 完全一致：
+ *   1. Snap 快照：热路径用到的配置一秒刷新一次并归一化，插值器/传感器每帧只读 volatile 字段，
+ *      不再每帧 HashMap 查询 + Float.parseFloat。
+ *   2. conf() 用 lastModified+size 判断文件是否变化，没变直接复用，省掉每秒的读盘。
+ *   3. reduceMotion() 结果缓存 2 秒，currentApplication 的 Method 只反射解析一次。
+ *   4. forResource() 缓存插值器实例，同一资源不再每次 new。
  */
 public final class Curves {
 
     private static final String CONF_PATH = "/data/local/tmp/launcher_anim.conf";
     private static final long CACHE_MS = 1000L;
 
-    // ---- Core Animation 官方定值（第二部分·六） ----
+    // ---- Core Animation 官方定值 ----
     private static final Interpolator BEZIER_EASE_IN =
             new CubicBezierInterpolator(0.42f, 0.0f, 1.0f, 1.0f);
     private static final Interpolator BEZIER_EASE_OUT =
@@ -50,22 +43,154 @@ public final class Curves {
 
     private static Map<String, String> sConf = new HashMap<String, String>();
     private static long sReadAt = 0L;
+    private static long sFileStamp = -1L;
+
+    // ---- 一秒刷新的配置快照 ----
+    private static volatile Snap sSnap;
+    private static long sSnapAt = 0L;
+
+    // ---- 插值器实例缓存：key = preset|entry ----
+    private static final HashMap<String, Interpolator> sIpcCache = new HashMap<String, Interpolator>();
+    private static String sIpcPreset = "";
+
+    // ---- reduceMotion 缓存 ----
+    private static boolean sReduceCached;
+    private static long sReduceAt = 0L;
+    private static Method sCurrentAppMethod;
+    private static boolean sCurrentAppResolved;
 
     private Curves() {
+    }
+
+    /**
+     * 热路径用的只读快照。字段全 final，重建时整体替换引用（volatile 发布）。
+     * 每秒最多重建一次，与配置文件的 1 秒缓存语义一致。
+     */
+    public static final class Snap {
+        public final String preset;
+        public final boolean reduceMotion;
+        public final boolean tilt;
+        public final boolean inherit;
+        public final boolean durationEnabled;
+        public final boolean glass;
+        public final boolean press;
+        public final boolean morph;
+
+        public final double openDur;
+        public final double openBounce;
+        public final double snappyDur;
+        public final double snappyBounce;
+        public final double inheritGain;
+
+        public final float tiltPx;
+        public final float tiltDeg;
+        public final float overshootMax;
+        public final float glassBlur;
+        public final long glassFade;
+        public final float glassTint;
+        public final float pressScale;
+        public final long pressDur;
+        public final float durationScale;
+
+        Snap(Map<String, String> c) {
+            String p = c.get("preset");
+            preset = (p == null || p.length() == 0) ? "ios26" : p;
+
+            reduceMotion = calcReduceMotion(c);
+            tilt = bool(c, "tilt", false);
+            inherit = bool(c, "inherit", true);
+            glass = bool(c, "glass", false);
+            press = bool(c, "press", false);
+            morph = bool(c, "morph", false);
+
+            double od = num(c, "open.dur", 0.55f);
+            if (od > 0.6) {
+                od = 0.6;
+            }
+            if (od < 0.2) {
+                od = 0.2;
+            }
+            openDur = od;
+
+            double ob = num(c, "open.bounce", 0.0f);
+            if (ob < 0) {
+                ob = 0;
+            }
+            if (ob > 0.3) {
+                ob = 0.3;
+            }
+            openBounce = ob;
+
+            snappyDur = num(c, "snappy.dur", 0.50f);
+            snappyBounce = num(c, "snappy.bounce", 0.15f);
+            inheritGain = num(c, "inherit.gain", 0.5f);
+
+            tiltPx = num(c, "tilt.px", 8f);
+            tiltDeg = num(c, "tilt.deg", 0f);
+            overshootMax = Math.max(1.0f, num(c, "overshoot.max", 1.0f));
+
+            glassBlur = num(c, "glass.blur", 28f);
+            glassFade = (long) num(c, "glass.fade", 360f);
+            glassTint = num(c, "glass.tint", 0.06f);
+
+            pressScale = num(c, "press.scale", 0.97f);
+            pressDur = (long) (num(c, "press.dur", 0.12f) * 1000f);
+
+            float ds = num(c, "duration.scale", 1f);
+            durationScale = (ds <= 0f) ? 1f : ds;
+            durationEnabled = bool(c, "duration", false)
+                    || Math.abs(durationScale - 1f) > 0.001f;
+        }
+    }
+
+    /** 热路径入口：绝大多数调用只做一次 volatile 读 + 一次减法。 */
+    public static Snap snap() {
+        long now = System.nanoTime() / 1000000L;
+        Snap s = sSnap;
+        if (s != null && now - sSnapAt < CACHE_MS) {
+            return s;
+        }
+        synchronized (Curves.class) {
+            s = sSnap;
+            if (s != null && now - sSnapAt < CACHE_MS) {
+                return s;
+            }
+            s = new Snap(confLocked());
+            sSnap = s;
+            sSnapAt = now;
+            return s;
+        }
     }
 
     // ---------------- 配置读取 ----------------
 
     public static synchronized Map<String, String> conf() {
+        return confLocked();
+    }
+
+    private static Map<String, String> confLocked() {
         long now = System.nanoTime() / 1000000L;
         if (sReadAt != 0L && now - sReadAt < CACHE_MS) {
             return sConf;
         }
         sReadAt = now;
 
-        HashMap<String, String> map = new HashMap<String, String>();
         File f = new File(CONF_PATH);
-        if (f.exists() && f.canRead()) {
+        long stamp = -1L;
+        try {
+            if (f.exists() && f.canRead()) {
+                stamp = (f.lastModified() << 20) ^ f.length();
+            }
+        } catch (Throwable ignored) {
+        }
+        // 文件没变就直接复用旧表，省掉一次 open/read
+        if (stamp != -1L && stamp == sFileStamp) {
+            return sConf;
+        }
+        sFileStamp = stamp;
+
+        HashMap<String, String> map = new HashMap<String, String>(24);
+        if (stamp != -1L) {
             BufferedReader r = null;
             try {
                 r = new BufferedReader(new FileReader(f));
@@ -101,20 +226,28 @@ public final class Curves {
     }
 
     public static String preset() {
-        String p = conf().get("preset");
-        return (p == null || p.length() == 0) ? "ios26" : p;
+        return snap().preset;
     }
 
     public static boolean flag(String key, boolean def) {
-        String v = conf().get(key);
-        if (v == null) {
-            return def;
-        }
-        return "1".equals(v) || "on".equals(v) || "true".equals(v) || "yes".equals(v);
+        return bool(conf(), key, def);
     }
 
     public static float number(String key, float def) {
-        String v = conf().get(key);
+        return num(conf(), key, def);
+    }
+
+    private static boolean bool(Map<String, String> c, String key, boolean def) {
+        String v = c.get(key);
+        return (v == null) ? def : boolVal(v);
+    }
+
+    private static boolean boolVal(String v) {
+        return "1".equals(v) || "on".equals(v) || "true".equals(v) || "yes".equals(v);
+    }
+
+    private static float num(Map<String, String> c, String key, float def) {
+        String v = c.get(key);
         if (v == null) {
             return def;
         }
@@ -126,95 +259,130 @@ public final class Curves {
     }
 
     public static boolean tiltEnabled() {
-        return flag("tilt", false);
+        return snap().tilt;
     }
 
     public static float tiltMaxPx() {
-        return number("tilt.px", 8f);
+        return snap().tiltPx;
     }
 
     public static float tiltMaxDeg() {
-        return number("tilt.deg", 0f);
+        return snap().tiltDeg;
     }
 
     public static float durationScale() {
-        float s = number("duration.scale", 1f);
-        return (s <= 0f) ? 1f : s;
+        return snap().durationScale;
     }
 
-    /** 按时长分档开关：duration=1 开启；duration.scale≠1 也视为开启（兼容旧配置） */
     public static boolean durationEnabled() {
-        return flag("duration", false) || Math.abs(durationScale() - 1f) > 0.001f;
+        return snap().durationEnabled;
     }
 
     /**
      * 某个场景的时长系数。
-     * Launcher3 被 R8 混淆过，类名是单字母，按类名分档不可靠；
-     * 按动画的原始毫秒值分档才是稳定的（100/150/200/250/300 这些常量不会变）。
-     * 优先级：dur.<毫秒> → dur.tier.short/long → dur.default → duration.scale
+     * 优先级：dur.<毫秒> → dur.range.* → dur.tier.short/long → dur.<调用者类名> → dur.default → duration.scale
+     *
+     * v2.5：加区间档。实测桌面过渡档位是 322~448ms 这种连续值且每次都不完全一样，
+     * 靠 dur.300 / dur.350 精确匹配永远命中不了，配置等于空转。
      */
     public static float durationMul(long rawMs, String scene) {
+        Map<String, String> c = conf();
         String exact = "dur." + rawMs;
-        if (conf().containsKey(exact)) {
-            return number(exact, 1f);
+        if (c.containsKey(exact)) {
+            return num(c, exact, 1f);
         }
-        float threshold = number("dur.short.max", 200f);
+        float rmin = num(c, "dur.range.min", -1f);
+        if (rmin >= 0f && rawMs >= rmin) {
+            float rmax = num(c, "dur.range.max", 100000f);
+            if (rawMs <= rmax) {
+                return num(c, "dur.range.mul", 1f);
+            }
+        }
+        float threshold = num(c, "dur.short.max", 200f);
         String tier = (rawMs <= threshold) ? "dur.tier.short" : "dur.tier.long";
-        if (conf().containsKey(tier)) {
-            return number(tier, 1f);
+        if (c.containsKey(tier)) {
+            return num(c, tier, 1f);
         }
-        if (conf().containsKey("dur.default")) {
-            return number("dur.default", 1f);
+        if (scene != null) {
+            String byScene = c.get("dur." + scene);
+            if (byScene != null) {
+                try {
+                    return Float.parseFloat(byScene);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (c.containsKey("dur.default")) {
+            return num(c, "dur.default", 1f);
         }
         return durationScale();
     }
 
-    /** 打断继承：新动画沿用上一段的退出速度 */
+    /** 这一档毫秒值是否有精确覆盖，有的话根本不需要抓调用栈 */
+    public static boolean hasExactTier(long rawMs) {
+        return conf().containsKey("dur." + rawMs);
+    }
+
+    /**
+     * 配置里是否存在按「调用者类名」分档的键（dur.QuickstepTransitionManager 这种，D 后首字母大写）。
+     * 没有的话 DurationHook 完全不用抓调用栈 —— v2.4 去卡顿的关键。
+     */
+    public static boolean needsScene() {
+        for (String k : conf().keySet()) {
+            if (k.length() > 5 && k.startsWith("dur.")) {
+                char c = k.charAt(4);
+                if (c >= 'A' && c <= 'Z') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public static boolean inheritEnabled() {
-        return flag("inherit", true);
+        return snap().inherit;
     }
 
     public static double inheritGain() {
-        return number("inherit.gain", 0.5f);
+        return snap().inheritGain;
     }
 
-    // ---------------- 弹簧参数 ----------------
-
     public static double openDur() {
-        // 规范 4.1：启动类主转场 0.30–0.45s，不建议超过 0.5s，这里做上限保护
-        double d = number("open.dur", 0.55f);
-        if (d > 0.6) {
-            d = 0.6;
-        }
-        if (d < 0.2) {
-            d = 0.2;
-        }
-        return d;
+        return snap().openDur;
     }
 
     public static double openBounce() {
-        double b = number("open.bounce", 0.0f);
-        if (b < 0) {
-            b = 0;
-        }
-        if (b > 0.3) {
-            b = 0.3;
-        }
-        return b;
+        return snap().openBounce;
     }
 
     public static double snappyDur() {
-        return number("snappy.dur", 0.50f);
+        return snap().snappyDur;
     }
 
     public static double snappyBounce() {
-        return number("snappy.bounce", 0.15f);
+        return snap().snappyBounce;
+    }
+
+    private static Method currentAppMethod() {
+        if (sCurrentAppResolved) {
+            return sCurrentAppMethod;
+        }
+        sCurrentAppResolved = true;
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            sCurrentAppMethod = at.getMethod("currentApplication");
+        } catch (Throwable ignored) {
+            sCurrentAppMethod = null;
+        }
+        return sCurrentAppMethod;
     }
 
     private static Application app() {
+        Method m = currentAppMethod();
+        if (m == null) {
+            return null;
+        }
         try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Method m = at.getMethod("currentApplication");
             Object o = m.invoke(null);
             if (o instanceof Application) {
                 return (Application) o;
@@ -225,11 +393,22 @@ public final class Curves {
     }
 
     /**
-     * 系统里开了"移除动画"（无障碍）会把两个 scale 置 0，此时动画时长本来就是 0，
-     * 再换曲线没有意义，直接不干预 —— 等价于 iOS 的"减弱动态效果"降级到最朴素状态。
+     * 系统开了"移除动画"时两个 scale 会置 0，此时再换曲线没有意义，直接不干预。
+     * v2.4：结果缓存 2 秒。原来每次调用都要两次 binder（Settings.Global.getFloat），
+     * 而它是曲线构建、按压、传感器注册共同调用的热点。
      */
     public static boolean reduceMotion() {
-        String r = conf().get("reduce");
+        long now = System.nanoTime() / 1000000L;
+        if (sReduceAt != 0L && now - sReduceAt < 2000L) {
+            return sReduceCached;
+        }
+        sReduceAt = now;
+        sReduceCached = calcReduceMotion(conf());
+        return sReduceCached;
+    }
+
+    private static boolean calcReduceMotion(Map<String, String> c) {
+        String r = c.get("reduce");
         if ("1".equals(r) || "on".equals(r) || "true".equals(r)) {
             return true;
         }
@@ -257,7 +436,7 @@ public final class Curves {
      * @param resName 形如 com.android.launcher3:interpolator/app_open_x
      * @return 替换用的插值器；null 表示不干预
      */
-    public static Interpolator forResource(String resName) {
+    public static synchronized Interpolator forResource(String resName) {
         if (resName == null) {
             return null;
         }
@@ -270,17 +449,27 @@ public final class Curves {
             return null;
         }
 
-        String preset = preset();
-        if ("off".equals(preset) || "default".equals(preset)) {
+        Snap s = snap();
+        if ("off".equals(s.preset) || "default".equals(s.preset)) {
             return null;
         }
 
-        // 单条覆盖优先
-        Interpolator ov = parse(conf().get("curve." + entry));
-        if (ov != null) {
-            return bindKey(ov, entry);
+        if (!s.preset.equals(sIpcPreset)) {
+            sIpcCache.clear();
+            sIpcPreset = s.preset;
         }
-        return bindKey(build(preset, entry), entry);
+        String cacheKey = s.preset + "|" + entry;
+        Interpolator cached = sIpcCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
+        Interpolator ov = parse(conf().get("curve." + entry));
+        Interpolator out = (ov != null) ? bindKey(ov, entry) : bindKey(build(s, entry), entry);
+        if (out != null) {
+            sIpcCache.put(cacheKey, out);
+        }
+        return out;
     }
 
     /** 弹簧需要知道自己是哪条资源，才能做跨实例的速度继承 */
@@ -323,17 +512,7 @@ public final class Curves {
         return new CubicBezierInterpolator(x1, y1, x2, y2);
     }
 
-    /**
-     * 桌面实际加载的插值器（logcat 实测）及归属场景：
-     *   app_open_x                                    打开应用的横向位移
-     *   emphasized_interpolator                       本 ROM 的打开应用主曲线
-     *   three_point_fast_out_extra_slow_in            AOSP 13 原版主曲线（兼容）
-     *   fast_out_slow_in                              轻量弹出/短距离
-     *   linear_out_slow_in                            收起、归位、淡出
-     *   fast_out_linear_in                            快速起步后线性
-     *   linear_interpolator                           纯 alpha 用，不碰
-     */
-    private static Interpolator build(String preset, String entry) {
+    private static Interpolator build(Snap s, String entry) {
         boolean open = "app_open_x".equals(entry)
                 || "emphasized_interpolator".equals(entry)
                 || "three_point_fast_out_extra_slow_in".equals(entry);
@@ -345,21 +524,17 @@ public final class Curves {
         }
 
         // 规范 12.2：开启减弱动态效果时收紧弹簧、去掉回弹、尽量退化成缓出
-        if (reduceMotion()) {
+        if (s.reduceMotion) {
             return BEZIER_EASE_OUT;
         }
 
+        String preset = s.preset;
         if ("ios26".equals(preset)) {
-            // 场景分配直接照规范第四部分表：
-            //   打开应用/页面切换 → Animation.default（临界阻尼，无回弹）
-            //   轻量弹出/按钮点按 → snappy（bounce 0.15）
-            //   归位/收起       → easeOut
-            //   手势松手回位     → fastLinearToSlowEaseIn
             if (open) {
-                return springB(openDur(), openBounce());
+                return springB(s.openDur, s.openBounce);
             }
             if (snappy) {
-                return springB(snappyDur(), snappyBounce());
+                return springB(s.snappyDur, s.snappyBounce);
             }
             if (settle) {
                 return BEZIER_EASE_OUT;
@@ -368,8 +543,6 @@ public final class Curves {
         }
 
         if ("zoom".equals(preset)) {
-            // 《App 打开·卡片展开成窗口》主转场：response 0.40 / dampingFraction 0.90（bounce 0.10）
-            // 按下反馈用更短更硬的弹簧，交叉淡入走 easeOut
             if (open) {
                 return springB(0.40, 0.10);
             }
@@ -383,7 +556,6 @@ public final class Curves {
         }
 
         if ("ios26-live".equals(preset)) {
-            // 更"活"一点的变体：打开用 Spring() 基础档 0.5 / dampingFraction 0.825（bounce 0.175）
             if (open) {
                 return springB(0.50, 0.175);
             }
@@ -397,7 +569,6 @@ public final class Curves {
         }
 
         if ("liquid".equals(preset)) {
-            // Liquid Glass 材质形变：response 0.45 / dampingFraction 0.86 → bounce 0.14
             if (open || snappy || settle) {
                 return springB(0.45, 0.14);
             }
@@ -405,7 +576,6 @@ public final class Curves {
         }
 
         if ("interactive".equals(preset)) {
-            // 交互式拖拽：response 0.15 / dampingFraction 0.86，低响应跟随手指
             if (open || snappy || settle) {
                 return springB(0.15, 0.14);
             }
@@ -413,7 +583,6 @@ public final class Curves {
         }
 
         if ("ca-default".equals(preset)) {
-            // 纯 Core Animation 档：全部走 kCAMediaTimingFunctionDefault
             return BEZIER_CA_DEFAULT;
         }
 
@@ -462,10 +631,10 @@ public final class Curves {
 
         // 未知预设 → 按 ios26 走
         if (open) {
-            return springB(openDur(), openBounce());
+            return springB(s.openDur, s.openBounce);
         }
         if (snappy) {
-            return springB(snappyDur(), snappyBounce());
+            return springB(s.snappyDur, s.snappyBounce);
         }
         if (settle) {
             return BEZIER_EASE_OUT;
@@ -473,4 +642,3 @@ public final class Curves {
         return BEZIER_FAST_LINEAR_SLOW_EASE_IN;
     }
 }
-

@@ -2,23 +2,26 @@ package com.xlh.launchercurve;
 
 import android.util.Log;
 import android.view.View;
-import android.view.animation.Interpolator;
+
+import java.util.HashMap;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 阶段 0「按下反馈」：源卡片/图标轻微下压 scale≈0.96–0.98，时长 0.1–0.15s。
- * 依据《App 打开 · 卡片逐渐展开成窗口 转场实现规范》阶段 0【社区参考】。
+ * 阶段 0「按下反馈」：图标轻微下压 scale≈0.96–0.98，时长 0.1–0.15s。
+ * 只对桌面图标（BubbleTextView / FolderIcon / ItemView）生效，松手立即回落。
  *
- * 只对桌面的图标 View（BubbleTextView / FolderIcon / ItemView 子类）生效，
- * 松手立即回落；Reduce Motion 开启时整段跳过（规范五：不做按下弹跳）。
+ * v2.4：
+ *   - 图标判定结果按 Class 缓存，不再每次 setPressed 都 getClass().getName() 拼字符串
+ *     （View#setPressed 是整个 Launcher 最热的调用点之一）；
+ *   - 参数改读 Curves.snap()，reduceMotion 已带缓存。
  */
 public final class PressHook {
 
     private static final String TAG = "XlhPress";
+    private static final HashMap<Class<?>, Boolean> sIconCache = new HashMap<Class<?>, Boolean>();
 
     private PressHook() {
     }
@@ -33,19 +36,20 @@ public final class PressHook {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
-                        View v = (View) param.thisObject;
                         if (!(param.args[0] instanceof Boolean)) {
                             return;
                         }
+                        View v = (View) param.thisObject;
                         if (!isIcon(v)) {
                             return;
                         }
                         boolean pressed = (Boolean) param.args[0];
-                        if (pressed && Curves.reduceMotion()) {
+                        Curves.Snap s = Curves.snap();
+                        if (pressed && s.reduceMotion) {
                             return;
                         }
-                        float target = pressed ? Curves.number("press.scale", 0.97f) : 1f;
-                        long dur = (long) (Curves.number("press.dur", 0.12f) * 1000f);
+                        float target = pressed ? s.pressScale : 1f;
+                        long dur = s.pressDur;
                         if (!pressed) {
                             dur = Math.max(120L, dur + 60L);
                         }
@@ -63,9 +67,18 @@ public final class PressHook {
     }
 
     private static boolean isIcon(View v) {
-        String cn = v.getClass().getName();
-        return cn.contains("BubbleTextView")
+        Class<?> c = v.getClass();
+        Boolean cached = sIconCache.get(c);
+        if (cached != null) {
+            return cached;
+        }
+        String cn = c.getName();
+        boolean r = cn.contains("BubbleTextView")
                 || cn.contains("FolderIcon")
                 || cn.endsWith("ItemView");
+        if (sIconCache.size() < 200) {
+            sIconCache.put(c, r);
+        }
+        return r;
     }
 }

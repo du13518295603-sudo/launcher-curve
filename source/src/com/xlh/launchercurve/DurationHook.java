@@ -9,25 +9,24 @@ import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 /**
- * 按时长改写动画速度 —— 不再是全局一个系数。
- *
- * Launcher3 的时长是编译期常量（方法里直接 ldc 一个 int 传给 setDuration），
- * 常量本身改不了，但所有动画最终都会经过 ValueAnimator.setDuration(long)，
- * 所以在这一层按「谁调的」区分场景，再乘各自的系数：
+ * 按时长改写动画速度 —— 按「原始毫秒数」或「调用者类名」分档。
  *
  *   duration=1            打开这套逻辑（默认 0 = 不动）
+ *   dur.300=0.90          精确按原始毫秒数
  *   dur.default=1.0       没匹配到的场景
- *   dur.QuickstepTransitionManager=0.85
- *   dur.AllAppsTransitionController=1.0
- *   dur.FolderAnimationManager=0.9
+ *   dur.QuickstepTransitionManager=0.85   按调用者类名（需要抓栈）
  *
- * duration=1 但先不写系数时，logcat（tag XlhDur）会把实际出现的场景名全打出来，
- * 照着日志里的类名补 dur.<类名>=x 就行，改配置不用重编译。
+ * v2.4 性能修复：
+ *   2.3 每次 ValueAnimator.setDuration 都 new Throwable().getStackTrace() 抓 32 帧，
+ *   这是 Launcher 主线程上最贵的一笔开销（每次几毫秒 + 几十个对象）。
+ *   现在只有「配置里真的存在 dur.<类名> 键」并且「精确毫秒档没命中」时才抓栈，
+ *   默认配置（只有 dur.300/350/...）下完全零抓栈。
  */
 public final class DurationHook {
 
     private static final String TAG = "XlhDur";
     private static final HashSet<String> sSeen = new HashSet<String>();
+    private static final int MAX_FRAMES = 16;
 
     private DurationHook() {
     }
@@ -47,8 +46,23 @@ public final class DurationHook {
                                 if (d <= 0) {
                                     return;
                                 }
-                                String scene = scene();
-                                float mul = Curves.durationMul(d, scene);
+                                Curves.Snap snap = Curves.snap();
+                                if (!snap.durationEnabled) {
+                                    return;
+                                }
+
+                                float mul;
+                                String scene = "-";
+                                if (Curves.hasExactTier(d)) {
+                                    // 精确档命中：不需要知道是谁调的
+                                    mul = Curves.durationMul(d, null);
+                                } else if (Curves.needsScene()) {
+                                    scene = scene();
+                                    mul = Curves.durationMul(d, scene);
+                                } else {
+                                    mul = Curves.durationMul(d, null);
+                                }
+
                                 long out = d;
                                 if (Math.abs(mul - 1f) > 0.001f) {
                                     out = (long) (d * mul);
@@ -62,16 +76,17 @@ public final class DurationHook {
                             }
                         }
                     });
-            Log.i(TAG, "已挂 ValueAnimator.setDuration（按场景分档）");
+            Log.i(TAG, "已挂 ValueAnimator.setDuration（按场景分档，抓栈="
+                    + (Curves.needsScene() ? "按需" : "关闭") + "）");
         } catch (Throwable t) {
             Log.w(TAG, "时长 hook 挂载失败: " + t);
         }
     }
 
-    /** 取第一个非框架的调用者类名作为场景标识 */
+    /** 取第一个非框架的调用者类名作为场景标识（仅在配置出现 dur.类名 键时才会被调用） */
     private static String scene() {
         StackTraceElement[] st = new Throwable().getStackTrace();
-        for (int i = 2; i < st.length && i < 32; i++) {
+        for (int i = 2; i < st.length && i < MAX_FRAMES; i++) {
             String c = st[i].getClassName();
             if (c.startsWith("com.xlh.") || c.startsWith("android.animation.")
                     || c.startsWith("android.view.animation.") || c.startsWith("java.")

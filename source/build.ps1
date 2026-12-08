@@ -1,11 +1,12 @@
-# 一键构建 LauncherCurve（无需 Gradle / Android Studio）
+# 一键构建 LauncherCurve 2.4（无需 Gradle / Android Studio）
 $ErrorActionPreference = "Stop"
 
 $tc   = "C:\Users\22570\Downloads\android-mods\toolchain"
 $jdk  = "$tc\jdk\jdk-17.0.2"
 $bt   = "$tc\bt\android-14"
 $plat = "$tc\plat\android-35\android.jar"
-$p    = "C:\Users\22570\Downloads\android-mods\launchercurve"
+$p    = $PSScriptRoot
+$ver = "2.4"
 
 $env:JAVA_HOME = $jdk
 $env:PATH = "$jdk\bin;$bt;$env:PATH"
@@ -39,7 +40,7 @@ Copy-Item "$p\out\base.apk" "$p\out\work.apk" -Force
 Write-Host "[6/6] 签名"
 & apksigner sign --ks "$p\xlh.jks" --ks-pass pass:android --key-pass pass:android `
     --v1-signing-enabled true --v2-signing-enabled true `
-    --out "$p\LauncherCurve-1.1.apk" "$p\out\aligned.apk"
+    --out "$p\LauncherCurve-$ver.apk" "$p\out\aligned.apk"
 
-Write-Host ("完成: " + $p + "\LauncherCurve-1.1.apk  " + (Get-Item "$p\LauncherCurve-1.1.apk").Length + " 字节")
+Write-Host ("完成: " + $p + "\LauncherCurve-$ver.apk  " + (Get-Item "$p\LauncherCurve-$ver.apk").Length + " 字节")
 

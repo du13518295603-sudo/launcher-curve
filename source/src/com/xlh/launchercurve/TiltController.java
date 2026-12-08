@@ -11,18 +11,21 @@ import android.util.Log;
 import android.view.View;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 
 /**
- * 桌面视差（对应 iOS 的 UIInterpolatingMotionEffect）：陀螺仪/姿态驱动的图标层微位移。
+ * 桌面视差（对应 iOS 的 UIInterpolatingMotionEffect）：姿态驱动的图标层微位移。
  *
- * 不是关键帧动画，是持续的实时插值：
- *   1. 用姿态传感器拿到 roll / pitch；
- *   2. 慢速基线（时间常数约 2 秒）跟着当前姿态走，所以只要保持一个姿势，
- *      偏移会自动回中 —— 这和 iOS 的手感一致，不会"歪着拿手机图标就一直偏"；
- *   3. 相对基线的差值 → 归一化 → 位移（可选叠加 3D 倾斜）。
+ * 只在桌面 onResume 期间注册传感器，退到后台立即注销。
  *
- * 只在桌面 onResume 期间注册传感器，退到后台立即注销，避免后台耗电。
- * 任何异常都不往外抛，保证桌面不会因为这里崩掉。
+ * v2.4 修复：
+ *   1. 增加 shutdown()/detach()：Launcher 销毁或实例被替换时停掉心跳、注销传感器，
+ *      修掉 2.3 里心跳 Runnable 永久持有旧 Activity 的泄漏。
+ *   2. resetView() 不再调用 mView.animate().cancel() —— 那会把 Launcher 自己对 DragLayer
+ *      的属性动画一起取消（打开抽屉时偶发跳变）。改成只恢复我们自己写过的 translation。
+ *   3. 记录并恢复 DragLayer 原始 translation，避免把 Launcher 自己的位移改掉。
+ *   4. 拖拽图标期间跳过位移，避免拖拽坐标被我们的 translation 拽偏。
+ *   5. apply() 每帧改读 Curves.snap()，不再两次 HashMap 查询。
  */
 public final class TiltController implements SensorEventListener {
 
@@ -38,6 +41,10 @@ public final class TiltController implements SensorEventListener {
     private static final float SMOOTH = 0.30f;
 
     private static TiltController sInst;
+    private static Field sDragObjectField;
+    private static boolean sDragFieldResolved;
+    private static Method sIsDraggingMethod;
+    private static boolean sIsDraggingResolved;
 
     private final Activity mActivity;
     private final View mView;
@@ -47,6 +54,9 @@ public final class TiltController implements SensorEventListener {
     private final float mDensity;
     private final float[] mRot = new float[9];
     private final float[] mOri = new float[3];
+
+    private final float mOrigTranslationX;
+    private final float mOrigTranslationY;
 
     private float mBaseRoll;
     private float mBasePitch;
@@ -60,11 +70,14 @@ public final class TiltController implements SensorEventListener {
     private boolean mDebug = Curves.flag("debug", false);
     private float mAppliedX;
     private float mAppliedY;
+    private boolean mAlive = true;
 
     private TiltController(Activity activity, View view) {
         mActivity = activity;
         mView = view;
         mDensity = view.getResources().getDisplayMetrics().density;
+        mOrigTranslationX = view.getTranslationX();
+        mOrigTranslationY = view.getTranslationY();
         mSensorManager = (SensorManager) activity.getSystemService(Activity.SENSOR_SERVICE);
         Sensor s = null;
         if (mSensorManager != null) {
@@ -88,26 +101,34 @@ public final class TiltController implements SensorEventListener {
         if (sInst != null && sInst.mActivity == activity) {
             return;
         }
+        // 旧实例（上一次 Launcher 实例）先收干净，防止心跳持有旧 Activity
+        detachLocked();
+
         try {
             View layer = findLayer(activity);
             if (layer == null) {
                 Log.w(TAG, "没找到 DragLayer，视差跳过");
                 return;
             }
-            sInst = new TiltController(activity, layer);
+            final TiltController inst = new TiltController(activity, layer);
+            sInst = inst;
             Log.i(TAG, "视差控制器已就绪，传感器="
-                    + (sInst.mSensor == null ? "无" : sInst.mSensor.getName()));
+                    + (inst.mSensor == null ? "无" : inst.mSensor.getName()));
 
             // 用低频心跳管传感器生命周期（有些 ROM 的焦点回调会误报，测过会来回抖，所以不用它）
-            final TiltController inst = sInst;
             inst.mHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
+                    if (!inst.mAlive) {
+                        return;
+                    }
                     try {
                         inst.heartbeatOnce();
                     } catch (Throwable ignored) {
                     }
-                    inst.mHandler.postDelayed(this, 1500L);
+                    if (inst.mAlive) {
+                        inst.mHandler.postDelayed(this, 1500L);
+                    }
                 }
             }, 700L);
         } catch (Throwable t) {
@@ -132,6 +153,28 @@ public final class TiltController implements SensorEventListener {
             return;
         }
         sInst.unregister();
+    }
+
+    /** Launcher.onDestroy 时调用：彻底停掉心跳与传感器，释放 Activity 引用 */
+    public static synchronized void detach() {
+        detachLocked();
+    }
+
+    private static void detachLocked() {
+        TiltController inst = sInst;
+        sInst = null;
+        if (inst != null) {
+            inst.shutdown();
+        }
+    }
+
+    private void shutdown() {
+        mAlive = false;
+        try {
+            mHandler.removeCallbacksAndMessages(null);
+        } catch (Throwable ignored) {
+        }
+        unregister();
     }
 
     // ---------------- 传感器 ----------------
@@ -178,7 +221,8 @@ public final class TiltController implements SensorEventListener {
             mHasBase = false;
             mOutRoll = 0f;
             mOutPitch = 0f;
-            Log.i(TAG, "视差已开启 px=" + Curves.tiltMaxPx() + "dp deg=" + Curves.tiltMaxDeg());
+            Curves.Snap s = Curves.snap();
+            Log.i(TAG, "视差已开启 px=" + s.tiltPx + "dp deg=" + s.tiltDeg);
         } catch (Throwable t) {
             Log.w(TAG, "注册传感器失败: " + t);
         }
@@ -198,11 +242,10 @@ public final class TiltController implements SensorEventListener {
 
     private void resetView() {
         try {
-            mView.animate().cancel();
-            mView.setTranslationX(0f);
-            mView.setTranslationY(0f);
-            mAppliedX = 0f;
-            mAppliedY = 0f;
+            mView.setTranslationX(mOrigTranslationX);
+            mView.setTranslationY(mOrigTranslationY);
+            mAppliedX = mOrigTranslationX;
+            mAppliedY = mOrigTranslationY;
             mAppliedSet = false;
             if (mPerspectiveReady) {
                 mView.setRotationX(0f);
@@ -212,10 +255,52 @@ public final class TiltController implements SensorEventListener {
         }
     }
 
+    /** Launcher 正在拖图标时不要去动 DragLayer 的 translation，否则拖拽坐标会偏 */
+    private boolean isDragging() {
+        try {
+            if (!sDragFieldResolved) {
+                sDragFieldResolved = true;
+                sDragObjectField = null;
+                sIsDraggingMethod = null;
+                Class<?> c = mView.getClass();
+                while (c != null && c != Object.class) {
+                    if (sDragObjectField == null) {
+                        try {
+                            Field f = c.getDeclaredField("mDragObject");
+                            f.setAccessible(true);
+                            sDragObjectField = f;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (sIsDraggingMethod == null) {
+                        try {
+                            Method m = c.getDeclaredMethod("isDragging");
+                            m.setAccessible(true);
+                            sIsDraggingMethod = m;
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    c = c.getSuperclass();
+                }
+            }
+            if (sIsDraggingMethod != null) {
+                Object r = sIsDraggingMethod.invoke(mView);
+                if (r instanceof Boolean && (Boolean) r) {
+                    return true;
+                }
+            }
+            if (sDragObjectField != null) {
+                return sDragObjectField.get(mView) != null;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
     @Override
     public void onSensorChanged(SensorEvent event) {
         try {
-            if (!mRegistered) {
+            if (!mRegistered || !mAlive) {
                 return;
             }
             if (!Curves.tiltEnabled()) {
@@ -284,11 +369,25 @@ public final class TiltController implements SensorEventListener {
     }
 
     private void apply(float nRoll, float nPitch) {
-        float px = Curves.tiltMaxPx() * mDensity;
-        float deg = Curves.tiltMaxDeg();
+        if (isDragging()) {
+            if (mAppliedSet) {
+                try {
+                    mView.setTranslationX(mOrigTranslationX);
+                    mView.setTranslationY(mOrigTranslationY);
+                } catch (Throwable ignored) {
+                }
+                mAppliedX = mOrigTranslationX;
+                mAppliedY = mOrigTranslationY;
+            }
+            return;
+        }
 
-        float wantX = -nRoll * px;
-        float wantY = nPitch * px * 0.6f;
+        Curves.Snap s = Curves.snap();
+        float px = s.tiltPx * mDensity;
+        float deg = s.tiltDeg;
+
+        float wantX = mOrigTranslationX - nRoll * px;
+        float wantY = mOrigTranslationY + nPitch * px * 0.6f;
 
         // 变化小于 0.3px 就不写，避免静止时也在刷整屏
         boolean moved = Math.abs(wantX - mAppliedX) > 0.3f || Math.abs(wantY - mAppliedY) > 0.3f;

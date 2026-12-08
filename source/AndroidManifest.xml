@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.xlh.launchercurve"
-    android:versionCode="6"
-    android:versionName="2.3">
+    android:versionCode="47"
+    android:versionName="2.4">
 
     <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="29" />
 
@@ -16,6 +16,8 @@
         <meta-data android:name="xposedminversion" android:value="93" />
     </application>
 </manifest>
+
+
 
 
 

@@ -2,38 +2,32 @@ package com.xlh.launchercurve;
 
 import android.view.animation.Interpolator;
 
-import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * 阻尼弹簧插值器，按 Apple Spring 模型实现。
  *
- * 构造方式：
  *   ofBounce(duration, bounce)   ω0 = 2π/duration, ζ = 1 - bounce
- *   new (response, dampingFraction)
  *
- * 速度继承（对应规范 5.2「可中断：新动画继承上一个动画速度」）：
- *   插值器每次被调用时用 nanoTime 记录 (输入, 输出)，算出上一段动画退出时的速度；
- *   若同一资源在 150ms 内重新从 0 起步，就把这段速度作为初速度 v0 代入弹簧解析解，
- *   而不是从静止重新起步 —— 表现为「打断后不回零、带着惯性接着走」。
+ * 速度继承：同一资源在 150ms 内重新从 0 起步时，把上一段的退出速度作为初速度代入解析解。
  *
- * 带初速度的解析解（x(0)=0, x'(0)=v0）：
- *   欠阻尼  x = 1 - e^(-ζωt)·(cos(ωd t) + (ζω - v0)/ωd·sin(ωd t))
- *   临界    x = 1 - e^(-ωt)·(1 + (ω - v0)t)
- *   过阻尼  x = 1 - A·e^(-λ1 t) - B·e^(-λ2 t)，A+B=1，λ 组合按 v0 修正
+ * v2.4 性能：
+ *   - getInterpolation 每帧只读 Curves.snap() 的字段，不再走 HashMap + Float.parseFloat；
+ *   - 状态表换成 ConcurrentHashMap，实例缓存自己的 State 引用，去掉每帧的全局 synchronized；
+ *   - 过冲上限在快照里算好，热路径无解析。
  */
 public final class SpringInterpolator implements Interpolator {
 
-    private static final double MAX_OVERSHOOT = 1.03;
     private static final long INHERIT_WINDOW_NS = 150000000L;   // 150ms
     private static final double INHERIT_CLAMP = 3.0;
 
     /** 每个资源一条速度状态，跨实例共享（AnimationUtils 每次都会 new 一个新的插值器） */
-    private static final HashMap<String, State> sStates = new HashMap<String, State>();
+    private static final ConcurrentHashMap<String, State> sStates = new ConcurrentHashMap<String, State>();
 
     private static final class State {
-        long lastNs;
-        float lastOut;
-        double vel;      // 归一化输出对真实时间的导数（1/秒）
+        volatile long lastNs;
+        volatile float lastOut;
+        volatile double vel;      // 归一化输出对真实时间的导数（1/秒）
     }
 
     private final double mOmega;
@@ -41,6 +35,7 @@ public final class SpringInterpolator implements Interpolator {
     private final double mDuration;
     private final double mEndValue;
     private final String mKey;
+    private volatile State mState;
 
     public SpringInterpolator(double response, double dampingFraction) {
         this(2.0 * Math.PI / response, clampZeta(dampingFraction), response, null);
@@ -116,14 +111,29 @@ public final class SpringInterpolator implements Interpolator {
 
     // ---------------- 速度继承 ----------------
 
-    private double pickInitialVelocity() {
-        if (mKey == null || !Curves.inheritEnabled()) {
+    private State state() {
+        State st = mState;
+        if (st != null) {
+            return st;
+        }
+        if (mKey == null) {
+            return null;
+        }
+        st = sStates.get(mKey);
+        if (st == null) {
+            State fresh = new State();
+            State prev = sStates.putIfAbsent(mKey, fresh);
+            st = (prev != null) ? prev : fresh;
+        }
+        mState = st;
+        return st;
+    }
+
+    private double pickInitialVelocity(Curves.Snap s) {
+        if (mKey == null || !s.inherit) {
             return 0.0;
         }
-        State st;
-        synchronized (sStates) {
-            st = sStates.get(mKey);
-        }
+        State st = state();
         if (st == null) {
             return 0.0;
         }
@@ -131,7 +141,7 @@ public final class SpringInterpolator implements Interpolator {
         if (now - st.lastNs > INHERIT_WINDOW_NS) {
             return 0.0;
         }
-        double v = st.vel * Curves.inheritGain() * mDuration;
+        double v = st.vel * s.inheritGain * mDuration;
         if (v > INHERIT_CLAMP) {
             v = INHERIT_CLAMP;
         }
@@ -142,34 +152,30 @@ public final class SpringInterpolator implements Interpolator {
     }
 
     private void remember(double out) {
-        if (mKey == null) {
+        State st = state();
+        if (st == null) {
             return;
         }
         long now = System.nanoTime();
-        synchronized (sStates) {
-            State st = sStates.get(mKey);
-            if (st == null) {
-                st = new State();
-                st.lastNs = now;
-                st.lastOut = (float) out;
-                sStates.put(mKey, st);
-                return;
-            }
-            double dt = (now - st.lastNs) / 1e9;
+        long prevNs = st.lastNs;
+        if (prevNs != 0L) {
+            double dt = (now - prevNs) / 1e9;
             if (dt > 0.004 && dt < 0.25) {
                 double v = (out - st.lastOut) / dt;
                 // 一阶低通，避免单帧噪声
                 st.vel = st.vel * 0.4 + v * 0.6;
             }
-            st.lastNs = now;
-            st.lastOut = (float) out;
         }
+        st.lastOut = (float) out;
+        st.lastNs = now;
     }
 
     @Override
     public float getInterpolation(float input) {
+        final Curves.Snap s = Curves.snap();
+
         if (input <= 0f) {
-            double v0 = pickInitialVelocity();
+            double v0 = pickInitialVelocity(s);
             if (v0 != 0.0) {
                 remember(0.0);
             }
@@ -183,7 +189,7 @@ public final class SpringInterpolator implements Interpolator {
         double v0 = 0.0;
         if (input < 0.08f) {
             // 起步阶段才允许继承，避免中途反复叠加
-            v0 = pickInitialVelocity();
+            v0 = pickInitialVelocity(s);
         }
         double v = value(input * mDuration, v0);
         if (mEndValue > 1e-6) {
@@ -192,13 +198,12 @@ public final class SpringInterpolator implements Interpolator {
         if (Double.isNaN(v) || Double.isInfinite(v)) {
             return input;
         }
-        // 过冲上限：默认 1.0（严格不出界）。打开应用类资源一律钳到 1.0，
-        // 否则从图标放大到全屏时会冲过头，窗口边缘露出屏幕外。
-        double cap = MAX_OVERSHOOT;
+        // 过冲上限：打开应用类资源一律钳到 1.0，否则从图标放大到全屏时会冲过头
+        double cap;
         if (mKey != null && (mKey.startsWith("app_open") || mKey.startsWith("open"))) {
             cap = 1.0;
         } else {
-            cap = Math.max(1.0f, Curves.number("overshoot.max", 1.0f));
+            cap = s.overshootMax;
         }
         if (v > cap) {
             v = cap;

@@ -3,15 +3,16 @@ package com.xlh.launchercurve;
 import android.graphics.Color;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.animation.Interpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
-import android.util.Log;
 
 import java.lang.reflect.Method;
+import java.util.HashMap;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
@@ -21,21 +22,18 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * 「卡片逐渐展开成窗口」的桌面侧视觉复刻（实验，默认关）。
  *
- * 说明：真正的窗口几何（窗口矩形、圆角、内容交叉淡入）由系统 RemoteAnimation +
- * SurfaceControl 变换完成，属于系统私有实现，模块层改它风险极高（黑屏/花屏）。
- * 这里做的是视觉层：点击图标瞬间在原位置叠一张「图标卡片」，
- * 按规范做几何插值展开到全屏 —— 位置、尺寸、圆角同步插值，图标随之放大淡出，
- * 卡片最后淡掉，露出系统已经就位的窗口。
+ * 真正的窗口几何由系统 RemoteAnimation + SurfaceControl 完成，模块层不碰。
+ * 这里只是在图标位置叠一张卡片做视觉展开。
  *
- * 参数（conf）：
- *   morph=0|1            开关
- *   morph.dur=0.42       主转场时长（规范 0.30–0.45）
- *   morph.bounce=0.10    回弹量（dampingFraction 0.90）
- *   morph.radius=26      终点圆角 dp
+ * v2.4：
+ *   - getIcon 的 Method 按 Class 缓存，不再每次点击反射查找；
+ *   - 参数改读 Curves.snap()；
+ *   - 尺寸变化小于 2px 时不重新 setLayoutParams，减少展开期间的布局次数。
  */
 public final class MorphHook {
 
     private static final String TAG = "XlhMorph";
+    private static final HashMap<Class<?>, Method> sIconMethods = new HashMap<Class<?>, Method>();
 
     private MorphHook() {
     }
@@ -52,7 +50,7 @@ public final class MorphHook {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
-                        if (Curves.reduceMotion()) {
+                        if (Curves.snap().reduceMotion) {
                             return;
                         }
                         if (!(param.args[0] instanceof View)) {
@@ -72,7 +70,13 @@ public final class MorphHook {
 
     private static Drawable iconOf(View v) {
         try {
-            Method m = v.getClass().getMethod("getIcon");
+            Class<?> c = v.getClass();
+            Method m = sIconMethods.get(c);
+            if (m == null) {
+                m = c.getMethod("getIcon");
+                m.setAccessible(true);
+                sIconMethods.put(c, m);
+            }
             Object o = m.invoke(v);
             if (o instanceof Drawable) {
                 return (Drawable) o;
@@ -106,6 +110,7 @@ public final class MorphHook {
 
         final float startRadius = Math.min(w, h) / 2f;
         float density = icon.getResources().getDisplayMetrics().density;
+        Curves.Snap s = Curves.snap();
         final float endRadius = Curves.number("morph.radius", 26f) * density;
 
         final GradientDrawable bg = new GradientDrawable();
@@ -128,26 +133,32 @@ public final class MorphHook {
         card.setX(l);
         card.setY(t);
 
+        final double durSec = Curves.number("morph.dur", 0.42f);
         Interpolator ip = SpringInterpolator.ofBounce(
-                Curves.number("morph.dur", 0.42f), Curves.number("morph.bounce", 0.10f));
-        long dur = (long) (Curves.number("morph.dur", 0.42f) * 1000f);
+                durSec, Curves.number("morph.bounce", 0.10f));
+        long dur = (long) (durSec * 1000f);
 
         android.animation.ValueAnimator anim =
                 android.animation.ValueAnimator.ofFloat(0f, 1f);
         anim.setDuration(dur);
         anim.setInterpolator(ip);
         anim.addUpdateListener(new android.animation.ValueAnimator.AnimatorUpdateListener() {
+            private int lastW = w;
+            private int lastH = h;
+
             @Override
             public void onAnimationUpdate(android.animation.ValueAnimator a) {
                 float p = (Float) a.getAnimatedValue();
                 float px = Math.max(0f, Math.min(1f, p));
                 int cw = (int) (w + (rootW - w) * px);
                 int ch = (int) (h + (rootH - h) * px);
-                ViewGroup.LayoutParams p2 = card.getLayoutParams();
-                if (p2.width != cw || p2.height != ch) {
+                if (Math.abs(cw - lastW) >= 2 || Math.abs(ch - lastH) >= 2) {
+                    ViewGroup.LayoutParams p2 = card.getLayoutParams();
                     p2.width = cw;
                     p2.height = ch;
                     card.setLayoutParams(p2);
+                    lastW = cw;
+                    lastH = ch;
                 }
                 card.setX(l * (1f - px));
                 card.setY(t * (1f - px));
